@@ -20,6 +20,7 @@ from torchtitan.distributed.accelerator_graph import (
     wrap_fwd_bwd_with_accelerator_graph,
 )
 from torchtitan.experiments.graph_trainer.configs import GraphTrainerCompileConfig
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.graph_pp.pipeline import (
     make_spmd_graph_runtime,
 )
@@ -83,7 +84,7 @@ class GraphTrainingEngine(TrainingEngine):
             )
         if config.parallelism.storage_sharding.symm_mem_scope is not None:
             raise ValueError(
-                "GraphTrainer's SimpleFSDP does not support "
+                "GraphTrainer does not support "
                 "parallelism.storage_sharding.symm_mem_scope; set it to None."
             )
         validate_memory_policy_config(config.compile)
@@ -253,6 +254,14 @@ class GraphTrainingEngine(TrainingEngine):
         if self.config.compile.trace_optimizer_step:
             for optimizer in self.optim.optimizers:
                 make_optimizer_capturable(optimizer)
+        if self.config.checkpointer is not None:
+            get_fsdp_strategy(
+                self.config.parallelism.storage_sharding
+            ).register_checkpoint_hooks(
+                self.model_parts,
+                self.optim.optimizers,
+                checkpointer=self.config.checkpointer,
+            )
 
     def forward_backward(
         self,
@@ -557,6 +566,9 @@ class GraphTrainer(Trainer):
                         "GraphPP does not support Ulysses context parallelism, "
                         f"used by {ulysses}."
                     )
+            get_fsdp_strategy(self.parallelism.storage_sharding).validate_config(
+                self.compile
+            )
 
     engine_cls = GraphTrainingEngine
     engine: GraphTrainingEngine
