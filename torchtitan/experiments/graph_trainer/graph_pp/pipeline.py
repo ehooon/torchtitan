@@ -37,10 +37,7 @@ from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     SPMDGradientAccumulationConfig,
 )
-from torchtitan.experiments.graph_trainer.fsdp_strategy import (
-    get_fsdp_strategy,
-    SIMPLE_FSDP_STRATEGY,
-)
+from torchtitan.experiments.graph_trainer.fsdp_strategy import get_fsdp_strategy
 from torchtitan.experiments.graph_trainer.graph_builder import (
     GraphExecutionPlan,
     GraphTrainerStageGraphProvider,
@@ -110,7 +107,7 @@ def _resolve_fsdp_placements(
 ) -> tuple[UnshardPlacement, ReduceGradPlacement]:
     """Resolve where each FSDP boundary runs.
 
-    GraphTrainerModel.parallelize applies SimpleFSDP
+    GraphTrainerModel.parallelize applies the selected storage-sharding strategy
     even on a singleton mesh, which still owns the finishing casts, so every run
     has both boundaries. ``gradient_accumulation_config`` only applies to SPMD
     with gradient accumulation. SPMD without gradient accumulation keeps both
@@ -252,13 +249,6 @@ def resolve_graph_execution_plan(
         parallelism: Parallelism configuration.
         pp_enabled: Whether pipeline parallelism is enabled.
     """
-    # FlexShard action extraction is added with PP and microbatch accumulation.
-    if (pp_enabled or num_microbatches > 1) and (
-        get_fsdp_strategy(parallelism.storage_sharding) is not SIMPLE_FSDP_STRATEGY
-    ):
-        raise ValueError(
-            "FlexShard currently requires no PP and one microbatch per step"
-        )
     if pp_enabled:
         _validate_graph_pp_config(
             compile_config=compile_config,
@@ -891,6 +881,12 @@ def graph_pipeline_llm(
         ),
         loss_fn=loss_fn,
     )
+
+    cleanup = get_fsdp_strategy(
+        parallelism.storage_sharding
+    ).post_metadata_inference_cleanup(model_parts)
+    if cleanup is not None:
+        graph_runtime.register_post_metadata_inference_cleanup(cleanup)
 
     return (
         graph_runtime,

@@ -11,7 +11,7 @@ metadata: its call ID, parameter FQNs and mesh axes. Collective targets identify
 unshards and reductions; call IDs keep interleaved bucket programs together. This module derives three groupings from them:
 
 - A bucket region is the run of nodes that unshards or reduces one bucket
-  (``_collect_bucket_regions``). Dedupe and scheduling reuse
+  (``_collect_bucket_regions``). Dedupe, scheduling and GraphPP extraction reuse
   or move whole regions.
 - A recompute region is an unshard region that SAC replays in backward as a unit
   (``RECOMPUTE_REGION``, set by ``mark_flex_shard_unshard_recompute_regions_pass``).
@@ -47,6 +47,13 @@ from torchtitan.experiments.graph_trainer.fsdp_patterns import (
     is_reduce_scatter_tensor,
     is_wait_tensor,
 )
+from torchtitan.experiments.graph_trainer.graph_pp.region_utils import (
+    has_users_outside_region,
+)
+from torchtitan.experiments.graph_trainer.graph_pp.split_fsdp_collectives import (
+    FSDPGraphRegions,
+)
+from torchtitan.experiments.graph_trainer.graph_pp.utils import graph_outputs
 from torchtitan.experiments.graph_trainer.mutation_utils import (
     base_tensor_for_mutation_target,
     mutation_target_nodes,
@@ -285,7 +292,7 @@ def _replay_blocker(
     outputs = [
         node
         for node in region
-        if storages[node] and any(user not in owned for user in node.users)
+        if storages[node] and has_users_outside_region(node, owned)
     ]
     input_storages = set().union(*(storages[node] for node in _region_inputs(region)))
     output_storages = set().union(*(storages[node] for node in outputs))
@@ -407,7 +414,7 @@ def mark_flex_shard_unshard_recompute_regions_pass(
             # Buffer initialization nodes get recompute_region=index.
             owned = set(region)
             for node in region:
-                if not storages[node] and any(user not in owned for user in node.users):
+                if not storages[node] and has_users_outside_region(node, owned):
                     continue
                 node.meta[RECOMPUTE_REGION] = index
                 node.meta["custom"] = dict(
@@ -598,11 +605,194 @@ def deduplicate_flex_shard_unshard_pass(
     return gm
 
 
+def _reduce_grad_transport_region(
+    region: Sequence[fx.Node],
+    *,
+    aliases: Mapping[fx.Node, Set[Hashable]],
+    writes: Mapping[fx.Node, Set[Hashable]],
+) -> set[fx.Node]:
+    """Keep packing in compute; extract scaling, communication and unpacking.
+
+    Copy-in initializes the packed storage through mutations, so value edges
+    alone cannot find the cut. Receive buffers may be allocated before launch,
+    and pre-divides of packed storage must remain after microbatch accumulation.
+    A 1-rank bucket has no collective: its transport is everything after the
+    copy-in, extracted only when it casts to the parameters' gradient dtype.
+    """
+    launches = [node for node in region if is_reduce_grad_collective(node)]
+    assert len(launches) <= 1, "Expected at most one reduction per FlexShard bucket"
+    own = set(region)
+
+    def ancestors(seeds):
+        result, pending = set(), list(seeds)
+        while pending:
+            node = pending.pop()
+            if node in result or node not in own:
+                continue
+            result.add(node)
+            pending.extend(node.all_input_nodes)
+        return result
+
+    if not launches:
+        transport = own - ancestors(
+            node
+            for node in region
+            if writes[node]
+            and any(
+                aliases[value] - writes[node]
+                for value in node.all_input_nodes
+                if isinstance(value.meta.get("val"), torch.Tensor)
+            )
+        )
+        # Microbatches accumulate in the reduce dtype before these casts. Without
+        # them, the unpacked views stay in compute and accumulate there.
+        if any(node.target is torch.ops.aten._to_copy.default for node in transport):
+            return transport
+        return set()
+    launch = launches[0]
+    input_ancestors = ancestors([launch.args[0]])
+    input_aliases = set().union(*(aliases[node] for node in input_ancestors))
+    before_launch = region[: region.index(launch)]
+    packers = [
+        node
+        for node in before_launch
+        if writes[node] & input_aliases
+        and any(
+            aliases[value] - writes[node]
+            for value in node.all_input_nodes
+            if isinstance(value.meta.get("val"), torch.Tensor)
+        )
+    ]
+    prefix = set()
+    packed_writes = set()
+    if packers:
+        packed_aliases = set().union(
+            *(writes[node] & input_aliases for node in packers)
+        )
+        packed_writes = {
+            node for node in before_launch if writes[node] & packed_aliases
+        }
+        last_packer = max(region.index(node) for node in packers)
+        prefix = ancestors(
+            node for node in packed_writes if region.index(node) <= last_packer
+        )
+    seeds = [*region[region.index(launch) :], *(packed_writes - prefix)]
+    transport, pending = set(), seeds
+    while pending:
+        node = pending.pop()
+        if node in transport or node in prefix or node not in own:
+            continue
+        transport.add(node)
+        pending.extend(node.all_input_nodes)
+    return transport
+
+
+def get_flex_shard_graph_regions(
+    gm: fx.GraphModule,
+    *,
+    param_grad_outputs: tuple[object, ...] | None = None,
+    include_reduce_grad_inputs: bool = True,
+) -> FSDPGraphRegions:
+    unshard_nodes = set()
+    reduce_regions = []
+    aliases = tensor_aliases(gm.graph)
+    writes = mutation_write_sets(gm.graph, aliases)
+    for (action, backward), regions in _collect_bucket_regions(gm.graph).items():
+        for region in regions:
+            if action == "unshard" and not backward:
+                unshard_nodes.update(region)
+            elif action == "reduce_grad":
+                reduce_regions.append(
+                    _reduce_grad_transport_region(
+                        region, aliases=aliases, writes=writes
+                    )
+                )
+    unshard_outputs = tuple(
+        node.name
+        for node in gm.graph.nodes
+        if node in unshard_nodes
+        and isinstance(node.meta.get("val"), torch.Tensor)
+        and has_users_outside_region(node, unshard_nodes)
+    )
+    packed_inputs = {}
+    region_by_node = {}
+    for key, region in enumerate(reduce_regions):
+        if not region:
+            continue
+        region_by_node.update((node, key) for node in region)
+        if not include_reduce_grad_inputs:
+            continue
+        inputs = {
+            dependency
+            for dependency in _region_inputs(region)
+            if isinstance(dependency.meta.get("val"), torch.Tensor)
+        }
+        if len(inputs) != 1:
+            raise ValueError(
+                f"FlexShard gradient bucket {key} requires one packed input, "
+                f"got {tuple(node.name for node in inputs)}"
+            )
+        packed_inputs[key] = next(iter(inputs))
+    output_owners = []
+    blocked_owners = set()
+    selected_outputs = (
+        graph_outputs(gm.graph) if param_grad_outputs is None else param_grad_outputs
+    )
+    for output in selected_outputs:
+        if not isinstance(output, fx.Node):
+            continue
+        pending = [output]
+        visited = set()
+        owners = set()
+        while pending:
+            node = pending.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            if node in region_by_node:
+                owners.add(region_by_node[node])
+            else:
+                pending.extend(node.all_input_nodes)
+        output_owners.append((output, owners))
+        if len(owners) > 1:
+            blocked_owners.update(owners)
+    grad_inputs = []
+    output_regions = []
+    extracted_owners = set()
+    for output, owners in output_owners:
+        if len(owners) == 1 and not owners & blocked_owners:
+            owner = next(iter(owners))
+            if include_reduce_grad_inputs:
+                grad_inputs.append((output.name, packed_inputs[owner].name))
+            output_regions.append(
+                (output.name, frozenset(node.name for node in reduce_regions[owner]))
+            )
+            extracted_owners.add(owner)
+    return FSDPGraphRegions(
+        unshard_node_names=frozenset(node.name for node in unshard_nodes),
+        unshard_output_names=unshard_outputs,
+        reduce_grad_node_names=frozenset(
+            node.name
+            for node, owner in region_by_node.items()
+            if owner in extracted_owners
+        ),
+        reduce_grad_inputs=tuple(grad_inputs),
+        reduce_grad_output_regions=tuple(output_regions),
+    )
+
+
 def flex_shard_fsdp_scheduling(
     gm: fx.GraphModule,
     example_inputs: tuple | None = None,
+    *,
+    schedule_all_gathers: bool = True,
+    schedule_reduce_scatters: bool = True,
 ) -> fx.GraphModule:
     """Prefetch one bucket's all-gather and delay one bucket's reduce-scatter wait.
+
+    ``schedule_all_gathers`` enables parameter prefetch;
+    ``schedule_reduce_scatters`` enables delaying gradient-reduction waits.
+    Disable a type when its collectives will be extracted and scheduled separately.
 
     All-gather prefetch. Each move must preserve data dependencies.
 
@@ -653,10 +843,11 @@ def flex_shard_fsdp_scheduling(
         unpack1
     """
 
-    collective_predicates = {
-        "unshard": is_all_gather_into_tensor,
-        "reduce_grad": is_reduce_scatter_tensor,
-    }
+    collective_predicates = {}
+    if schedule_all_gathers:
+        collective_predicates["unshard"] = is_all_gather_into_tensor
+    if schedule_reduce_scatters:
+        collective_predicates["reduce_grad"] = is_reduce_scatter_tensor
 
     for module in gm.modules():
         if not isinstance(module, fx.GraphModule):

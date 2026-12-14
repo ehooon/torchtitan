@@ -499,6 +499,41 @@ class TestGraphTrainerNumerics(unittest.TestCase):
             )
         )
 
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_gradient_accumulation_vs_eager(self):
+        self.assertTrue(
+            _run_flex_shard_llama3_loss_compare(
+                baseline_config="llama3_eager_fsdp_gradient_accumulation_numerics",
+                test_config="llama3_graph_flex_shard_gradient_accumulation_numerics",
+                ngpus=4,
+                bitwise=False,
+            )
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_every_microbatch_vs_eager(self):
+        self.assertTrue(
+            _run_flex_shard_llama3_loss_compare(
+                baseline_config="llama3_eager_fsdp_gradient_accumulation_numerics",
+                test_config=(
+                    "llama3_graph_flex_shard_gradient_accumulation_every_microbatch_numerics"
+                ),
+                ngpus=4,
+                bitwise=False,
+            )
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("flex_shard"), "needs flex_shard")
+    def test_dense_llama3_flex_shard_graph_pp_vs_eager(self):
+        self.assertTrue(
+            _run_flex_shard_llama3_loss_compare(
+                baseline_config="llama3_eager_fsdp_pp_numerics",
+                test_config="llama3_graph_flex_shard_pp_numerics",
+                ngpus=4,
+                bitwise=False,
+            )
+        )
+
     @unittest.skip(
         "Disabled: flaky single-rank crash in DSv3 MoE EP all-to-all. Losses "
         "match eager bitwise for ~12 steps, then one EP rank hard-crashes; "

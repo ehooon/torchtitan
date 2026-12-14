@@ -48,9 +48,11 @@ from torchtitan.experiments.graph_trainer.flex_shard_passes import (
     deduplicate_flex_shard_unshard_pass,
     flex_shard_fsdp_scheduling,
     flex_shard_save_nodes,
+    get_flex_shard_graph_regions,
     mark_flex_shard_unshard_recompute_regions_pass,
 )
 from torchtitan.experiments.graph_trainer.fsdp_strategy import FsdpGraphStrategy
+from torchtitan.experiments.graph_trainer.graph_pp.utils import graph_outputs
 from torchtitan.experiments.graph_trainer.trainer import GraphTrainer
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.decoder import Decoder
@@ -158,7 +160,7 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
     """FlexShard sharding, initialization and clipping for traced training graphs.
 
     Unlike ``FlexShardConfig``, it shards through GraphTrainer's manual
-    scheduling buckets, supports EP, and initializes parameters from their
+    scheduling buckets, supports EP and PP, and initializes parameters from their
     global layouts. Dtype-changing model-only checkpoint exports need upstream
     support for preserving local shard metadata during conversion.
     """
@@ -180,7 +182,6 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
                 ),
                 ("tensor_parallel_degree", parallelism.tensor_parallel_degree),
                 ("context_parallel_degree", parallelism.context_parallel_degree),
-                ("pipeline_parallel_degree", parallelism.pipeline_parallel_degree),
             )
             if degree != 1
         ]
@@ -403,8 +404,38 @@ class FlexShardStrategy(FsdpGraphStrategy):
     def deduplicate_unshards_pass(self):
         return deduplicate_flex_shard_unshard_pass
 
+    @property
+    def scheduling_function(self):
+        return flex_shard_fsdp_scheduling
+
     def scheduling_pass(self, *, module_bucket_plans, state_fqns):
         return functools.partial(flex_shard_fsdp_scheduling)
+
+    def scheduling_options(self, *, all_gathers, reduce_scatters, all_reduces):
+        if not (all_gathers or reduce_scatters):
+            return None
+        return dict(
+            schedule_all_gathers=all_gathers, schedule_reduce_scatters=reduce_scatters
+        )
+
+    def graph_regions(
+        self,
+        gm,
+        *,
+        param_input_names=(),
+        num_param_grads=0,
+        param_grad_output_start=0,
+        include_reduce_grad_inputs=True,
+    ):
+        return get_flex_shard_graph_regions(
+            gm,
+            param_grad_outputs=tuple(
+                graph_outputs(gm.graph)[
+                    param_grad_output_start : param_grad_output_start + num_param_grads
+                ]
+            ),
+            include_reduce_grad_inputs=include_reduce_grad_inputs,
+        )
 
     def prepare_memory_policy(self, gm, *, policy_fn, parallelism, save_unshards):
         reshard_after_forward = get_fsdp_reshard_after_forward_policy(
@@ -451,6 +482,15 @@ class FlexShardStrategy(FsdpGraphStrategy):
         model_parts = torch.nn.ModuleList(model_parts)
         for optimizer in optimizers.optimizers:
             register_optimizer_checkpoint_hook(optimizer, model_parts)
+
+    def post_metadata_inference_cleanup(self, model_parts):
+        def cleanup() -> None:
+            for model_part in model_parts:
+                model_part.reshard()
+                for parameter in model_part.parameters():
+                    parameter.grad = None
+
+        return cleanup
 
 
 FLEX_SHARD_STRATEGY = FlexShardStrategy()

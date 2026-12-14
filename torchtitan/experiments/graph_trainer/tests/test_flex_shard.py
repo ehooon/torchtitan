@@ -26,6 +26,7 @@ import torch.distributed.checkpoint as dcp
 import torch.fx as fx
 from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.passes.fake_tensor_prop import FakeTensorProp
 from torch.testing._internal.common_distributed import (
     MultiThreadedTestCase,
@@ -53,7 +54,10 @@ from torchtitan.components.optim import DistMuon, GradientClipper, OptimizersCon
 from torchtitan.components.optim.ema import EMA
 from torchtitan.config import TORCH_DTYPE_MAP
 from torchtitan.config.parallelism import ParallelismConfig
-from torchtitan.experiments.graph_trainer.common_utils import _MODULE_FQN
+from torchtitan.experiments.graph_trainer.common_utils import (
+    _MODULE_FQN,
+    RECOMPUTE_REGION,
+)
 from torchtitan.experiments.graph_trainer.configs import (
     GraphTrainerCompileConfig,
     to_graph_trainer_config,
@@ -83,6 +87,7 @@ from flex_shard import (
     FSDP_MESH_AXIS_NAMES_META,
     FSDP_PARAM_FQNS_META,
     get_placements,
+    GradientReduction,
 )
 from flex_shard.custom_placements import Shard
 
@@ -97,6 +102,7 @@ from torchtitan.experiments.graph_trainer.flex_shard_passes import (
     buffers_written_in_forward,
     deduplicate_flex_shard_unshard_pass,
     flex_shard_fsdp_scheduling,
+    get_flex_shard_graph_regions,
     mark_flex_shard_unshard_recompute_regions_pass,
 )
 
@@ -638,27 +644,6 @@ class TestFlexShardValidation(TestCase):
                         checkpointer=checkpointer,
                     )
 
-    def test_execution_plan_requires_one_spmd_microbatch(self) -> None:
-        from torchtitan.experiments.graph_trainer.graph_pp.pipeline import (
-            resolve_graph_execution_plan,
-        )
-
-        parallelism = ParallelismConfig(storage_sharding=GraphTrainerFlexShardConfig())
-        for num_microbatches, pp_enabled in ((1, False), (2, False), (1, True)):
-            with self.subTest(num_microbatches=num_microbatches, pp_enabled=pp_enabled):
-                context = (
-                    self.assertRaisesRegex(ValueError, "FlexShard.*one microbatch")
-                    if pp_enabled or num_microbatches > 1
-                    else contextlib.nullcontext()
-                )
-                with context:
-                    resolve_graph_execution_plan(
-                        GraphTrainerCompileConfig(),
-                        num_microbatches=num_microbatches,
-                        parallelism=parallelism,
-                        pp_enabled=pp_enabled,
-                    )
-
     @parametrize(
         "build,match",
         [
@@ -668,11 +653,6 @@ class TestFlexShardValidation(TestCase):
                     "hsdp",
                     dict(parallelism=dict(data_parallel_replicate_degree=2)),
                     "data_parallel_replicate_degree",
-                ),
-                (
-                    "pipeline_parallel",
-                    dict(parallelism=dict(pipeline_parallel_degree=2)),
-                    "pipeline_parallel_degree",
                 ),
                 (
                     "cpu_offload",
@@ -899,6 +879,17 @@ class TestFlexShardRecipes(TestCase):
                     "numerics",
                     "llama3_graph_flex_shard_numerics",
                 ),
+                (
+                    "numerics_gradient_accumulation",
+                    "numerics",
+                    "llama3_graph_flex_shard_gradient_accumulation_numerics",
+                ),
+                (
+                    "numerics_gradient_accumulation_every_microbatch",
+                    "numerics",
+                    "llama3_graph_flex_shard_gradient_accumulation_every_microbatch_numerics",
+                ),
+                ("numerics_pp", "numerics", "llama3_graph_flex_shard_pp_numerics"),
                 ("precompile", "precompile", "llama3_precompile_fsdp_flex_shard"),
                 (
                     "b200_dist_moe",
@@ -916,6 +907,262 @@ class TestFlexShardRecipes(TestCase):
         )
         with patch.dict(os.environ, {"TORCHTITAN_PRECOMPILE_ARTIFACT_DIR": "unused"}):
             replace(getattr(recipes, name)())
+
+
+class TestFlexShardGraphRegions(TestCase):
+    """What GraphPP extracts of a FlexShard graph, from its annotations alone."""
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        self.get_regions = get_flex_shard_graph_regions
+        self.graph = fx.Graph()
+        self.call_ids = {}
+
+    def _node(self, target, *args, action=None, fqns=(), val="t", **meta):
+        node = self.graph.call_function(target, args)
+        node.meta["val"] = torch.empty(2) if val == "t" else val
+        if action is not None:
+            node.meta["custom"] = {
+                FSDP_CALL_ID_META: self.call_ids.setdefault(fqns, len(self.call_ids)),
+                FSDP_PARAM_FQNS_META: fqns,
+                FSDP_MESH_AXIS_NAMES_META: ("fsdp",),
+            }
+        node.meta["autograd_backward"] = action == "reduce_grad"
+        node.meta.update(meta)
+        return node
+
+    def _reduce_bucket(self, fqn, *, extra_input=None, collective=True):
+        """A packed gradient buffer and the nodes that reduce it in place."""
+        aten, c10d = torch.ops.aten, torch.ops._c10d_functional
+        x = self.graph.placeholder(f"x_{fqn.replace('.', '_')}")
+        x.meta["val"] = torch.empty(2)
+        packed = self._node(aten.empty_like.default, x)
+        region = dict(action="reduce_grad", fqns=(fqn,))
+        scratch = self._node(aten.empty_like.default, packed, **region)
+        execution, source = [], packed
+        if collective:
+            reduced = self._node(
+                c10d.reduce_scatter_tensor.default, packed, "sum", 1, "pg", **region
+            )
+            source = self._node(c10d.wait_tensor.default, reduced, **region)
+            execution = [reduced, source]
+        received = self._node(aten.empty_like.default, source, **region)
+        args = (received, source) if extra_input is None else (received, extra_input)
+        write = self._node(aten.copy_.default, *args, **region)
+        output = self._node(aten.slice.Tensor, received, 0, 0, 2)
+        return SimpleNamespace(
+            packed=packed,
+            scratch=scratch,
+            execution=(*execution, received, write, output),
+            output=output,
+        )
+
+    def _finish(self, *outputs):
+        self.graph.output(tuple(outputs))
+        return fx.GraphModule({}, self.graph)
+
+    def test_each_reduction_extracts_only_its_execution_nodes(self) -> None:
+        first, second = self._reduce_bucket("a.weight"), self._reduce_bucket("b.weight")
+        regions = self.get_regions(self._finish(first.output, second.output))
+        self.assertEqual(
+            regions.reduce_grad_node_names,
+            {node.name for bucket in (first, second) for node in bucket.execution},
+        )
+        self.assertEqual(
+            regions.reduce_grad_inputs,
+            (
+                (first.output.name, first.packed.name),
+                (second.output.name, second.packed.name),
+            ),
+        )
+
+    def test_an_output_of_two_reductions_blocks_both(self) -> None:
+        first, second, third = (
+            self._reduce_bucket(f"{name}.weight") for name in ("a", "b", "c")
+        )
+        both = self._node(torch.ops.aten.add.Tensor, first.output, second.output)
+        regions = self.get_regions(
+            self._finish(first.output, both, second.output, third.output)
+        )
+        self.assertEqual(
+            regions.reduce_grad_node_names, frozenset(n.name for n in third.execution)
+        )
+        self.assertEqual(
+            regions.reduce_grad_inputs, ((third.output.name, third.packed.name),)
+        )
+
+    def test_packing_stays_before_accumulation_and_predivide_stays_in_transport(
+        self,
+    ) -> None:
+        aten, c10d = torch.ops.aten, torch.ops._c10d_functional
+        gradient = self.graph.placeholder("gradient")
+        gradient.meta["val"] = torch.empty(2, dtype=torch.float16)
+        region = dict(action="reduce_grad", fqns=("a.weight",))
+        packed = self._node(aten.empty_like.default, gradient, **region)
+        copy_in = self._node(aten.copy_.default, packed, gradient, **region)
+        copy_in.meta["val"] = packed.meta["val"]
+        divide = self._node(aten.div_.Scalar, packed, 2, **region)
+        divide.meta["val"] = packed.meta["val"]
+        received = self._node(aten.empty_like.default, packed, **region)
+        launch = self._node(
+            c10d.reduce_scatter_tensor.default, packed, "sum", 1, "pg", **region
+        )
+        wait = self._node(c10d.wait_tensor.default, launch, **region)
+        copy_out = self._node(aten.copy_.default, received, wait, **region)
+        regions = self.get_regions(self._finish(copy_out))
+        self.assertEqual(regions.reduce_grad_inputs, ((copy_out.name, packed.name),))
+        self.assertEqual(
+            regions.reduce_grad_node_names,
+            {divide.name, received.name, launch.name, wait.name, copy_out.name},
+        )
+        self.assertNotIn(copy_in.name, regions.reduce_grad_node_names)
+
+    @parametrize("reduce_dtype", [torch.bfloat16, torch.float32])
+    def test_one_rank_bucket_extracts_its_unpacking_only_with_casts(
+        self, reduce_dtype
+    ) -> None:
+        # Private flex_shard modules: imported here so that a move breaks only this test.
+        from flex_shard.flex_shard.bucket_comm import begin_reduce_grad
+        from flex_shard.flex_shard.bucket_storage import ParamInfo
+
+        shapes = (torch.Size([4, 2]), torch.Size([3]))
+        infos = [
+            ParamInfo(
+                fqn=f"w{index}",
+                global_shape=shape,
+                global_stride=torch.empty(shape).stride(),
+                dtype=torch.float32,
+                requires_grad=True,
+                placements=(Shard(0),),
+                param_dtype=torch.bfloat16,
+                reduce_dtype=reduce_dtype,
+            )
+            for index, shape in enumerate(shapes)
+        ]
+        # Tracing a 1-rank bucket uses neither its process group nor a stream.
+        mesh = SimpleNamespace(
+            size=lambda: 1, get_local_rank=lambda: 0, get_group=lambda: None
+        )
+        reduction = GradientReduction(op=dist.ReduceOp.SUM)
+
+        def backward(*grads):
+            sharded = begin_reduce_grad(list(grads), infos, mesh, reduction, None)
+            # Autograd casts each grad to its fp32 parameter's dtype.
+            return [grad.to(torch.float32) for grad in sharded.finish()]
+
+        gm = make_fx(backward, tracing_mode="fake")(
+            *(torch.empty(shape, dtype=torch.bfloat16) for shape in shapes)
+        )
+        nodes = [node for node in gm.graph.nodes if node.op == "call_function"]
+        for node in nodes:
+            node.meta.update(
+                autograd_backward=True,
+                custom={
+                    FSDP_CALL_ID_META: 0,
+                    FSDP_PARAM_FQNS_META: ("w0", "w1"),
+                    FSDP_MESH_AXIS_NAMES_META: ("fsdp",),
+                },
+            )
+        regions = self.get_regions(gm)
+        if reduce_dtype == torch.float32:
+            # Without casts, the views of the packed buffer accumulate in compute.
+            self.assertEqual(regions.reduce_grad_inputs, ())
+            return
+        (pack,) = (
+            node
+            for node in nodes
+            if node.target is torch.ops.fsdp.chunk_cat_mixed_dtype.default
+        )
+        packed = pack.kwargs["out"].args[0]
+        outputs = gm.graph.find_nodes(op="output")[0].args[0]
+        self.assertEqual(
+            regions.reduce_grad_inputs,
+            tuple((output.name, packed.name) for output in outputs),
+        )
+        self.assertEqual(
+            regions.reduce_grad_node_names,
+            {node.name for node in nodes[nodes.index(pack) + 1 :]},
+        )
+
+    def test_a_reduction_needs_one_packed_input(self) -> None:
+        extra = self.graph.placeholder("extra")
+        extra.meta["val"] = torch.empty(2)
+        bucket = self._reduce_bucket("a.weight", extra_input=extra)
+        with self.assertRaisesRegex(ValueError, "requires one packed input"):
+            self.get_regions(self._finish(bucket.output))
+
+    def test_views_of_finished_gradients_join_their_reduction(self) -> None:
+        aten, c10d = torch.ops.aten, torch.ops._c10d_functional
+        x = self.graph.placeholder("x")
+        x.meta["val"] = torch.empty(2)
+        packed = self._node(aten.empty_like.default, x)
+        region = dict(action="reduce_grad", fqns=("a.weight",))
+        self._node(c10d.reduce_scatter_tensor.default, packed, "sum", 1, "pg", **region)
+        received = self._node(aten.empty_like.default, packed, **region)
+        unpacked = self._node(aten.view.default, received, [2])
+        gm = self._finish(unpacked)
+        regions = self.get_regions(gm, include_reduce_grad_inputs=False)
+        self.assertEqual(
+            self.get_regions(gm, include_reduce_grad_inputs=False), regions
+        )
+        self.assertEqual(regions.unshard_node_names, frozenset())
+        self.assertIn(unpacked.name, regions.reduce_grad_node_names)
+        self.assertEqual(
+            unpacked.meta["custom"][FSDP_CALL_ID_META],
+            received.meta["custom"][FSDP_CALL_ID_META],
+        )
+
+    def test_unshards_are_forward_nodes_and_their_tensor_outputs(self) -> None:
+        aten = torch.ops.aten
+        x = self.graph.placeholder("x")
+        x.meta["val"] = torch.empty(2)
+        region = dict(action="unshard", fqns=("a.weight",))
+        gathered = self._node(aten.clone.default, x, **region)
+        no_tensor = self._node(aten.view.default, gathered, [2], val=None, **region)
+        weight = self._node(aten.view.default, gathered, [2], **region)
+        used = self._node(aten.sin.default, weight)
+        replay = self._node(aten.clone.default, x, autograd_backward=True, **region)
+        regions = self.get_regions(self._finish(used, replay, no_tensor))
+        self.assertEqual(
+            regions.unshard_node_names, {gathered.name, no_tensor.name, weight.name}
+        )
+        self.assertEqual(regions.unshard_output_names, (weight.name,))
+
+    def _gather(self, shard, **meta):
+        return self._node(
+            torch.ops._c10d_functional.all_gather_into_tensor.default,
+            shard,
+            2,
+            "pg",
+            action="unshard",
+            fqns=("a.weight",),
+            **meta,
+        )
+
+    def _shard(self):
+        shard = self.graph.placeholder("shard")
+        shard.meta["val"] = torch.empty(2)
+        return shard
+
+    def test_chunk_copies_of_one_call_are_separate_regions(self) -> None:
+        shard = self._shard()
+        first, second = self._gather(shard, chunk_id=0), self._gather(shard, chunk_id=1)
+        self._finish(first, second)
+        regions = _collect_bucket_regions(self.graph)[("unshard", False)]
+        regions.sort(key=lambda region: region[0].meta["chunk_id"])
+        self.assertEqual(regions, [[first], [second]])
+
+    def test_backward_replays_of_one_call_are_separate_regions(self) -> None:
+        shard = self._shard()
+        replays = [
+            self._gather(shard, autograd_backward=True, **{RECOMPUTE_REGION: index})
+            for index in range(2)
+        ]
+        self._finish(*replays)
+        regions = _collect_bucket_regions(self.graph)[("unshard", True)]
+        regions.sort(key=lambda region: region[0].meta[RECOMPUTE_REGION])
+        self.assertEqual(regions, [[replays[0]], [replays[1]]])
 
 
 class TestFlexShardScheduling(TestCase):
@@ -1471,6 +1718,7 @@ class TestFlexShardScheduling(TestCase):
 instantiate_parametrized_tests(TestFlexShardValidation)
 instantiate_parametrized_tests(TestFlexShardRecipes)
 instantiate_parametrized_tests(TestFlexShardEPGradClip)
+instantiate_parametrized_tests(TestFlexShardGraphRegions)
 
 
 if __name__ == "__main__":

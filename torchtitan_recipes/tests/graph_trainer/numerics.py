@@ -150,6 +150,32 @@ def llama3_graph_flex_shard_numerics():
     return _flex_shard(_fsdp_only(llama3_graph_numerics(), dp_shard=4))
 
 
+def llama3_eager_fsdp_gradient_accumulation_numerics():
+    return _fsdp_only(llama3_eager_hsdp_gradient_accumulation_numerics(), dp_shard=4)
+
+
+def llama3_graph_flex_shard_gradient_accumulation_numerics():
+    return _flex_shard(
+        _fsdp_only(llama3_graph_hsdp_gradient_accumulation_numerics(), dp_shard=4)
+    )
+
+
+def llama3_graph_flex_shard_gradient_accumulation_every_microbatch_numerics():
+    config = llama3_graph_flex_shard_gradient_accumulation_numerics()
+    accumulation = config.compile.spmd_gradient_accumulation
+    accumulation.fsdp_param_unshard_mode = "every_microbatch"
+    accumulation.fsdp_grad_reduce_mode = "every_microbatch"
+    return config
+
+
+def llama3_eager_fsdp_pp_numerics():
+    return _fsdp_only(llama3_eager_hsdp_pp_numerics(), dp_shard=2)
+
+
+def llama3_graph_flex_shard_pp_numerics():
+    return _flex_shard(_fsdp_only(llama3_graph_hsdp_pp_numerics(), dp_shard=2))
+
+
 def deepseek_v3_eager_numerics():
     config = deepseek_v3_debugmodel(
         seq_len=2048,
