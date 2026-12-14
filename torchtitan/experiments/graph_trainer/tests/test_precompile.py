@@ -9,6 +9,7 @@ import pickle
 import tempfile
 import unittest
 from dataclasses import dataclass, field
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -327,20 +328,29 @@ class TestConfigFingerprint(unittest.TestCase):
             pass
 
         model = _make_stub_model(params=[("w", torch.zeros(4, 4))], buffers=[])
-        context = _StubParallelismContext(
-            storage_sharding=GraphTrainerFlexShardConfig()
-        )
 
-        def fingerprint(placement):
+        def fingerprint(placement, placement_fn=None):
+            context = _StubParallelismContext(
+                storage_sharding=GraphTrainerFlexShardConfig(placement_fn=placement_fn)
+            )
             with patch(
                 "torchtitan.experiments.graph_trainer.flex_shard.get_placements",
                 return_value=(placement,),
             ):
                 return compute_config_fingerprint(model, _StubCompileConfig(), context)
 
+        def placement_fn(*_):
+            return {}
+
+        self.assertEqual(fingerprint(Shard(0)), fingerprint(Shard(0), placement_fn))
+        self.assertEqual(
+            fingerprint(Shard(0), placement_fn),
+            fingerprint(Shard(0), partial(placement_fn)),
+        )
         # Both split the 4 rows over 2 ranks as 2 + 2, so local shapes are equal.
         self.assertNotEqual(
-            fingerprint(Shard(0)), fingerprint(BlockShard(blocks_per_rank=(1, 1)))
+            fingerprint(Shard(0), placement_fn),
+            fingerprint(BlockShard(blocks_per_rank=(1, 1)), placement_fn),
         )
         self.assertEqual(fingerprint(Shard(0)), fingerprint(Shard(0)))
         self.assertEqual(fingerprint(Opaque()), fingerprint(Opaque()))

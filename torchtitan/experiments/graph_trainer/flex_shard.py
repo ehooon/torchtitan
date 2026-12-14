@@ -22,6 +22,7 @@ from flex_shard import (
     get_placements,
     init_from_full,
     MixedPrecisionPolicy,
+    PlacementFn,
     register_optimizer_checkpoint_hook,
     set_state_dict_global_layouts,
 )
@@ -165,6 +166,8 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
     support for preserving local shard metadata during conversion.
     """
 
+    placement_fn: PlacementFn | None = None
+
     def validate_model(
         self,
         model_config: "BaseModel.Config",
@@ -293,7 +296,9 @@ class GraphTrainerFlexShardConfig(FlexShardConfig):
             param_dtype=TORCH_DTYPE_MAP[precision.param_dtype],
             reduce_dtype=TORCH_DTYPE_MAP[precision.reduce_dtype],
         )
-        placement_fn = partial(_shard_placements_fn, shard_placements)
+        placement_fn = self.placement_fn or partial(
+            _shard_placements_fn, shard_placements
+        )
         *module_buckets, final_bucket = get_default_transformer_block_buckets(
             len(model.config.layers),
             moe_layer_ids=frozenset(
@@ -399,6 +404,12 @@ class FlexShardStrategy(FsdpGraphStrategy):
 
     def parameter_placements(self, parameter):
         return get_placements(parameter)
+
+    def storage_fingerprint(self, config):
+        config_type, options = super().storage_fingerprint(config)
+        return config_type, tuple(
+            (name, value) for name, value in options if name != "placement_fn"
+        )
 
     @property
     def deduplicate_unshards_pass(self):
