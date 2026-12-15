@@ -19,14 +19,18 @@ from torchtitan.models.base.model import FlopsEstimator
 from torchtitan.models.base.module import Module, ModuleDict
 from torchtitan.models.common.attention import (
     AttentionMetadataMap,
+    create_varlen_metadata_for_document,
     FlexAttentionMetadata,
+    VarlenAttentionMetadata,
+    VarlenInnerAttention,
 )
+from torchtitan.models.common.attn_gym import causal_conv1d, require_attn_gym
 from torchtitan.models.common.decoder import Decoder, TransformerBlock
 from torchtitan.models.common.flops import active_parameter_flops_per_token
 from torchtitan.models.common.linear import Linear
 from torchtitan.models.common.moe import MoE, register_moe_load_balancing_hook
 from torchtitan.models.common.nn_modules import RMSNorm
-from .attention import Inkling2Attention, short_convolution
+from .attention import Inkling2Attention, short_convolution, uses_attn_gym_short_conv
 from .state_dict_adapter import Inkling2StateDictAdapter
 
 # T = tokens, D = hidden width, B = residual blocks, Q = learned queries,
@@ -230,9 +234,19 @@ class Inkling2Block(TransformerBlock):
             k_TD = v_TD = q_TD
         attention_mask = attention_metadata[type(self.attention.inner_attention)]
         assert isinstance(attention_mask, FlexAttentionMetadata)
-        attn_TD = self.attention(q_TD, k_TD, v_TD, positions_T, attention_mask)
+        conv_metadata = attention_metadata[VarlenInnerAttention]
+        assert isinstance(conv_metadata, VarlenAttentionMetadata)
+        cu_seqlens = conv_metadata.cu_seq_q
+        attn_TD = self.attention(
+            q_TD,
+            k_TD,
+            v_TD,
+            positions_T,
+            attention_mask,
+            conv_cu_seqlens=cu_seqlens,
+        )
         partial_TD = short_convolution(
-            attn_TD, self.attention_conv, positions_T
+            attn_TD, self.attention_conv, positions_T, cu_seqlens=cu_seqlens
         ).float()
         if self.is_boundary:
             # Reusing the FP32 snapshot also accumulates its mix gradients in FP32.
@@ -253,7 +267,9 @@ class Inkling2Block(TransformerBlock):
             padding_mask_T=padding_mask,
             aux_loss_denominator=aux_loss_denominator,
         )
-        mlp_TD = short_convolution(mlp_TD, self.ffn_conv, positions_T)
+        mlp_TD = short_convolution(
+            mlp_TD, self.ffn_conv, positions_T, cu_seqlens=cu_seqlens
+        )
         return (partial_TD + mlp_TD.float()).to(x_TD.dtype), *blocks
 
 
@@ -276,6 +292,8 @@ class Inkling2(Decoder):
             raise ValueError(
                 "Inkling 2 does not support tensor or context parallelism."
             )
+        if uses_attn_gym_short_conv(parallelism_context.world_mesh.device_type):
+            require_attn_gym(causal_conv1d)
         return super().parallelize(
             parallelism_context=parallelism_context, parallelism=parallelism, **kwargs
         )
@@ -300,6 +318,32 @@ class Inkling2(Decoder):
         self.embed_norm = config.embed_norm.build()
         self.eps = config.embed_norm.eps
         self.final_query = nn.Parameter(torch.empty(config.dim, dtype=torch.float32))
+
+    def _get_attention_metadata(
+        self,
+        positions: torch.Tensor,
+        *,
+        padding_mask: torch.Tensor | None = None,
+        max_num_documents: int | None = None,
+    ) -> AttentionMetadataMap:
+        attention_metadata = super()._get_attention_metadata(
+            positions,
+            padding_mask=padding_mask,
+            max_num_documents=max_num_documents,
+        )
+        # Packed offsets for the short convolutions, built once per microbatch
+        # and reused by every layer visit. They use the varlen backend's key
+        # because they are its metadata type. Without a document bound, T slots
+        # keep the shape fixed for graph capture.
+        conv_metadata = create_varlen_metadata_for_document(
+            positions,
+            padding_mask=padding_mask,
+            max_num_documents=(
+                positions.numel() if max_num_documents is None else max_num_documents
+            ),
+            max_context_length=self.config.max_context_length,
+        )
+        return {**attention_metadata, VarlenInnerAttention: conv_metadata}
 
     def _run_layers(
         self,
